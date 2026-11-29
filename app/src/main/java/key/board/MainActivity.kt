@@ -13,7 +13,6 @@ import androidx.core.content.edit
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.google.android.material.slider.Slider
-import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
@@ -40,6 +39,17 @@ class MainActivity : AppCompatActivity() {
         voiceTypingMenu.setOnClickListener {
             toggleVoiceTypingMenu(voiceTypingMenu, voiceTypingPanel, voiceTypingChevron)
         }
+        val voiceSettings = getSharedPreferences(VoiceTypingSettings.FILE_NAME, MODE_PRIVATE)
+        val pcecSwitch = findViewById<com.google.android.material.materialswitch.MaterialSwitch>(R.id.voicePcecSwitch)
+        val vadSwitch = findViewById<com.google.android.material.materialswitch.MaterialSwitch>(R.id.voiceVadSwitch)
+        pcecSwitch.isChecked = voiceSettings.getBoolean(VoiceTypingSettings.KEY_PCEC_ENABLED, true)
+        vadSwitch.isChecked = voiceSettings.getBoolean(VoiceTypingSettings.KEY_VAD_ENABLED, false)
+        pcecSwitch.setOnCheckedChangeListener { _, enabled ->
+            voiceSettings.edit { putBoolean(VoiceTypingSettings.KEY_PCEC_ENABLED, enabled) }
+        }
+        vadSwitch.setOnCheckedChangeListener { _, enabled ->
+            voiceSettings.edit { putBoolean(VoiceTypingSettings.KEY_VAD_ENABLED, enabled) }
+        }
 
         if (intent.getBooleanExtra(EXTRA_REQUEST_AUDIO_PERMISSION, false)) {
             requestAudioPermission()
@@ -51,9 +61,8 @@ class MainActivity : AppCompatActivity() {
 
         val themePreferences = getSharedPreferences(KeyboardThemePreferences.FILE_NAME, MODE_PRIVATE)
         val colorWheel = findViewById<ColorWheelView>(R.id.keyboardColorWheel)
-        val selectedColorLabel = findViewById<TextView>(R.id.selectedColorLabel)
-        val saturationSlider = findViewById<Slider>(R.id.saturationSlider)
-        val brightnessSlider = findViewById<Slider>(R.id.brightnessSlider)
+        val saturationSlider = findViewById<Slider>(R.id.saturationSlider).apply { stepSize = 0f }
+        val brightnessSlider = findViewById<Slider>(R.id.brightnessSlider).apply { stepSize = 0f }
         val preview = findViewById<KeyboardPreviewView>(R.id.keyboardPreview)
         var updatingControls = false
         var selectedHsv = FloatArray(3)
@@ -65,16 +74,8 @@ class MainActivity : AppCompatActivity() {
             return if (nightMode) Color.rgb(49, 51, 59) else Color.WHITE
         }
 
-        fun displayColor(color: Int) {
-            selectedColorLabel.text = getString(
-                R.string.selected_color_format,
-                String.format(Locale.ROOT, "#%06X", 0xFFFFFF and color)
-            )
-        }
-
-        fun syncColor(color: Int, persist: Boolean) {
-            val hsv = FloatArray(3)
-            Color.colorToHSV(color, hsv)
+        fun syncColor(color: Int, persist: Boolean, hsvOverride: FloatArray? = null) {
+            val hsv = hsvOverride?.copyOf() ?: FloatArray(3).also { Color.colorToHSV(color, it) }
             selectedHsv = hsv.copyOf()
             updatingControls = true
             try {
@@ -84,7 +85,6 @@ class MainActivity : AppCompatActivity() {
             } finally {
                 updatingControls = false
             }
-            displayColor(color)
             if (persist) themePreferences.edit { putInt(KeyboardThemePreferences.KEY_COLOR, color) }
             preview.invalidate()
         }
@@ -102,14 +102,14 @@ class MainActivity : AppCompatActivity() {
             if (!updatingControls && fromUser) {
                 val hsv = selectedHsv.copyOf()
                 hsv[1] = value / 100f
-                syncColor(Color.HSVToColor(hsv), persist = true)
+                syncColor(Color.HSVToColor(hsv), persist = true, hsvOverride = hsv)
             }
         }
         brightnessSlider.addOnChangeListener { _, value, fromUser ->
             if (!updatingControls && fromUser) {
                 val hsv = selectedHsv.copyOf()
                 hsv[2] = value / 100f
-                syncColor(Color.HSVToColor(hsv), persist = true)
+                syncColor(Color.HSVToColor(hsv), persist = true, hsvOverride = hsv)
             }
         }
 
@@ -139,11 +139,11 @@ class MainActivity : AppCompatActivity() {
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    val heightDelta = ((dragStartY - event.rawY) / resources.displayMetrics.density)
-                        .toInt()
-                    if (kotlin.math.abs(heightDelta) > 1) didResize = true
+                    val upwardDeltaDp = ((dragStartY - event.rawY) /
+                        resources.displayMetrics.density).toInt()
+                    if (kotlin.math.abs(upwardDeltaDp) > 1) didResize = true
                     if (didResize) {
-                        preview.previewKeyHeightDp = (dragStartHeight + heightDelta).coerceIn(
+                        preview.previewKeyHeightDp = (dragStartHeight + upwardDeltaDp).coerceIn(
                             KeyboardThemePreferences.MIN_KEY_HEIGHT_DP,
                             KeyboardThemePreferences.MAX_KEY_HEIGHT_DP
                         )

@@ -9,6 +9,7 @@
     <string name="color_wheel_description">Color wheel</string>
     <string name="selected_color_format">Selected key color: %1$s</string>
     <string name="reset_theme">Reset to phone theme</string>
+    <string name="reset_theme_short">Reset</string>
     <string name="saturation_label">Saturation</string>
     <string name="brightness_label">Brightness</string>
     <string name="keyboard_preview_title">Keyboard preview</string>
@@ -18,7 +19,9 @@
     <string name="voice_typing_title">Voice typing</string>
     <string name="voice_typing_expand">Open voice typing settings</string>
     <string name="voice_typing_collapse">Close voice typing settings</string>
-    <string name="voice_typing_hint">Voice typing settings will appear here.</string>
+    <string name="voice_typing_hint">Offline English dictation uses the bundled ASR4ALL Medium model. Tap the keyboard microphone to start, then tap again to finish and insert the transcript.</string>
+    <string name="voice_pcec_setting">Punctuation, capitalization and correction (PCEC)</string>
+    <string name="voice_vad_setting">Voice activity detection (VAD)</string>
     <string name="voice_permission_granted">Microphone ready. Tap the keyboard mic to start voice typing.</string>
     <string name="setup_section_title">Get started</string>
     <string name="step_enable_title">1. Enable Keyboard</string>

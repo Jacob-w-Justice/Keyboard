@@ -177,6 +177,10 @@ class ColorWheelView @JvmOverloads constructor(
 object KeyboardThemePreferences {
     const val FILE_NAME = "keyboard_theme"
     const val KEY_COLOR = "letter_color"
+    const val KEY_ABC_COLOR = "abc_key_color"
+    const val KEY_COLOR_TARGET = "color_wheel_target"
+    const val COLOR_TARGET_BASE = 0
+    const val COLOR_TARGET_ABC = 1
     const val KEY_HEIGHT_DP = "keyboard_key_height_dp"
     const val DEFAULT_KEY_HEIGHT_DP = 46
     const val MIN_KEY_HEIGHT_DP = 36

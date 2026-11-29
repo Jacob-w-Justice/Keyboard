@@ -32,7 +32,7 @@
         <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="20dp"
+            android:layout_marginTop="14dp"
             app:cardBackgroundColor="?attr/colorSurfaceContainerLow"
             app:cardCornerRadius="20dp"
             app:cardElevation="0dp"
@@ -44,7 +44,7 @@
                 android:layout_height="wrap_content"
                 android:gravity="center_horizontal"
                 android:orientation="vertical"
-                android:padding="18dp">
+                android:padding="12dp">
 
                 <TextView
                     android:layout_width="match_parent"
@@ -56,17 +56,38 @@
 
                 <LinearLayout
                     android:layout_width="match_parent"
-                    android:layout_height="190dp"
-                    android:layout_marginTop="10dp"
+                    android:layout_height="160dp"
+                    android:layout_marginTop="6dp"
                     android:gravity="center_vertical"
                     android:orientation="horizontal">
 
-                    <key.board.ColorWheelView
-                        android:id="@+id/keyboardColorWheel"
+                    <LinearLayout
                         android:layout_width="0dp"
-                        android:layout_height="190dp"
+                        android:layout_height="match_parent"
                         android:layout_weight="1"
-                        android:importantForAccessibility="yes" />
+                        android:gravity="center_horizontal"
+                        android:orientation="vertical">
+
+                        <key.board.ColorWheelView
+                            android:id="@+id/keyboardColorWheel"
+                            android:layout_width="match_parent"
+                            android:layout_height="120dp"
+                            android:importantForAccessibility="yes" />
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnResetTheme"
+                            style="?attr/materialButtonOutlinedStyle"
+                            android:layout_width="wrap_content"
+                            android:layout_height="32dp"
+                            android:layout_marginTop="8dp"
+                            android:contentDescription="@string/reset_theme"
+                            android:minHeight="0dp"
+                            android:paddingStart="8dp"
+                            android:paddingEnd="8dp"
+                            android:text="@string/reset_theme_short"
+                            android:textSize="11sp"
+                            app:cornerRadius="10dp" />
+                    </LinearLayout>
 
                     <LinearLayout
                         android:layout_width="0dp"
@@ -94,7 +115,7 @@
                             <com.google.android.material.slider.Slider
                                 android:id="@+id/saturationSlider"
                                 android:layout_width="40dp"
-                                android:layout_height="140dp"
+                                android:layout_height="112dp"
                                 android:orientation="vertical"
                                 android:value="100"
                                 android:valueFrom="0"
@@ -119,7 +140,7 @@
                             <com.google.android.material.slider.Slider
                                 android:id="@+id/brightnessSlider"
                                 android:layout_width="40dp"
-                                android:layout_height="140dp"
+                                android:layout_height="112dp"
                                 android:orientation="vertical"
                                 android:value="100"
                                 android:valueFrom="0"
@@ -128,23 +149,6 @@
                     </LinearLayout>
                 </LinearLayout>
 
-                <TextView
-                    android:id="@+id/selectedColorLabel"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="4dp"
-                    android:gravity="center"
-                    android:textColor="?attr/colorOnSurfaceVariant"
-                    android:textSize="13sp" />
-
-                <com.google.android.material.button.MaterialButton
-                    android:id="@+id/btnResetTheme"
-                    style="?attr/materialButtonOutlinedStyle"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
-                    android:text="@string/reset_theme"
-                    app:cornerRadius="14dp" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
@@ -277,6 +281,21 @@
                     android:text="@string/voice_typing_hint"
                     android:textColor="?attr/colorOnSurfaceVariant"
                     android:textSize="13sp" />
+
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/voicePcecSwitch"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:text="@string/voice_pcec_setting"
+                    android:textColor="?attr/colorOnSurface" />
+
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/voiceVadSwitch"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/voice_vad_setting"
+                    android:textColor="?attr/colorOnSurface" />
 
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
