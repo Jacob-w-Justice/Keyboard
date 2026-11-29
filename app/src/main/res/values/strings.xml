@@ -1,0 +1,37 @@
+<resources>
+    <string name="app_name">Keyboard</string>
+    <string name="subtype_en_us">English (US)</string>
+    <string name="themes_title">Themes</string>
+    <string name="themes_expand">Open theme customization</string>
+    <string name="themes_collapse">Close theme customization</string>
+    <string name="color_picker_title">Keyboard color</string>
+    <string name="color_picker_hint">The background automatically uses a darker shade for contrast.</string>
+    <string name="color_wheel_description">Color wheel</string>
+    <string name="selected_color_format">Selected key color: %1$s</string>
+    <string name="reset_theme">Reset to phone theme</string>
+    <string name="saturation_label">Saturation</string>
+    <string name="brightness_label">Brightness</string>
+    <string name="keyboard_preview_title">Keyboard preview</string>
+    <string name="keyboard_preview_description">Preview of the current keyboard appearance. Tap to edit its size.</string>
+    <string name="preview_edit_size">Edit keyboard size</string>
+    <string name="preview_drag_resize">↕ Drag edge · tap to finish</string>
+    <string name="voice_typing_title">Voice typing</string>
+    <string name="voice_typing_expand">Open voice typing settings</string>
+    <string name="voice_typing_collapse">Close voice typing settings</string>
+    <string name="voice_typing_hint">Voice typing settings will appear here.</string>
+    <string name="voice_permission_granted">Microphone ready. Tap the keyboard mic to start voice typing.</string>
+    <string name="setup_section_title">Get started</string>
+    <string name="step_enable_title">1. Enable Keyboard</string>
+    <string name="step_enable_desc">Enable "Keyboard" in your system settings</string>
+    <string name="btn_open_settings">Open Keyboard Settings</string>
+    <string name="step_select_title">2. Select Keyboard</string>
+    <string name="step_select_desc">Switch your active input method to "Keyboard"</string>
+    <string name="btn_switch_ime">Switch Input Method</string>
+    <string name="test_title">Test Your Keyboard</string>
+    <string name="test_field_hint">Tap here to test typing…</string>
+    <string name="status_enabled">✓ Enabled in system settings</string>
+    <string name="status_not_enabled">Not enabled in settings yet</string>
+    <string name="status_selected">✓ Active input method</string>
+    <string name="status_not_selected">Another keyboard is currently active</string>
+    <string name="nav_mode_format">Navigation Mode: %1$s</string>
+</resources>
