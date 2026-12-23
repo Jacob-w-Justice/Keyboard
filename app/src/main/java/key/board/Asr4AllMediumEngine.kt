@@ -43,6 +43,8 @@ internal class Asr4AllMediumEngine private constructor(
         private const val FILTER_CACHE_SIZE = 1_728_000
         private const val ATTENTION_CACHE_SIZE = 548_354
         private const val PCEC_CACHE_SIZE = 166_976
+        private const val SPECULATIVE_STEP_SAMPLES = SAMPLES_PER_FRAME * 4
+        private const val SPECULATIVE_MIN_INTERVAL_MS = 160L
         private val PAUSE_THRESHOLDS = intArrayOf(1, 2, 4, 8, 16, 32, 64, 128)
 
         private val KNOWN_TIERS = mapOf(
@@ -103,6 +105,10 @@ internal class Asr4AllMediumEngine private constructor(
                     }
                 }
                 module.loadMethod(tier.method)
+                if (pcecEnabled) {
+                    module.loadMethod(tier.pcecMethod)
+                    module.loadMethod(tier.pcecFlushMethod)
+                }
                 if (vadEnabled) module.loadMethod("vad_dft")
                 return Asr4AllMediumEngine(module, metadata, tier, pcecEnabled)
             } catch (error: Throwable) {
@@ -122,10 +128,16 @@ internal class Asr4AllMediumEngine private constructor(
         module, tier, vocabulary, blankId, pcecMeta, pcecVocabulary, pcecBlankId, pcecControl, pcecEnabled
     )
 
-    fun accept(pcm16kMono: FloatArray, onRawAvailable: (String) -> Unit): Transcript {
-        session.accept(pcm16kMono, onRawAvailable)
+    fun accept(pcm16kMono: FloatArray, onLiveAvailable: (String) -> Unit): Transcript {
+        session.accept(pcm16kMono, onLiveAvailable)
         return Transcript(session.rawTranscript(), session.processedTranscript(includeTail = false))
     }
+
+    fun resetSession(sentenceStart: Boolean = true) {
+        session.reset(sentenceStart)
+    }
+
+    fun liveTranscript(): String = session.liveTranscript()
 
     fun detectSpeech(oneSecondOfPcm16kMono: FloatArray): FloatArray {
         require(oneSecondOfPcm16kMono.size == 16_000) { "VAD expects exactly one second of 16 kHz mono PCM." }
@@ -174,32 +186,163 @@ internal class Asr4AllMediumEngine private constructor(
         private var finished = false
         private var decodeSequence = 0
         private var previousDecodeNs = 0L
+        private var lastSpeculativeBufferSize = 0
+        private var lastSpeculativeTimeMs = 0L
+        private var lastSpeculativeDurationMs = 0L
+        private var lastLiveTranscript = ""
 
-        fun accept(samples: FloatArray, onRawAvailable: (String) -> Unit) {
+        fun reset(sentenceStart: Boolean = true) {
+            pcmBuffer.clear()
+            frameIds.clear()
+            filterCache.fill(0f)
+            attentionCache.fill(0f)
+            pcec?.reset(sentenceStart)
+            finished = false
+            lastSpeculativeBufferSize = 0
+            lastSpeculativeTimeMs = 0L
+            lastSpeculativeDurationMs = 0L
+            lastLiveTranscript = ""
+        }
+
+        fun accept(samples: FloatArray, onLiveAvailable: (String) -> Unit) {
             check(!finished) { "This ASR4ALL session is already finished." }
             pcmBuffer.append(samples)
+            var committed = false
             while (pcmBuffer.size >= tier.pcmSamples) {
-                runEncoderStep(onRawAvailable)
+                runEncoderStep(tier.commitFrames)
                 pcmBuffer.remove(SAMPLES_PER_FRAME * tier.commitFrames)
+                committed = true
+            }
+            if (committed) {
+                lastSpeculativeBufferSize = pcmBuffer.size
+                lastSpeculativeTimeMs = SystemClock.elapsedRealtime()
+                val liveText = if (pcmBuffer.size >= SAMPLES_PER_FRAME) {
+                    val startedMs = SystemClock.elapsedRealtime()
+                    val preview = buildSpeculativeTranscript()
+                    lastSpeculativeDurationMs = SystemClock.elapsedRealtime() - startedMs
+                    preview
+                } else {
+                    computeCommittedLiveTranscript()
+                }
+                lastLiveTranscript = liveText
+                onLiveAvailable(liveText)
+            } else {
+                maybeRunSpeculativePreview(onLiveAvailable)
             }
         }
 
-        fun finish(onRawAvailable: (String) -> Unit) {
+        fun finish(onLiveAvailable: (String) -> Unit) {
             if (finished) return
-            while (pcmBuffer.size > 0) {
-                runEncoderStep(onRawAvailable)
-                pcmBuffer.remove(SAMPLES_PER_FRAME * tier.commitFrames)
+            while (pcmBuffer.size >= SAMPLES_PER_FRAME / 2) {
+                val remainingFrames = (pcmBuffer.size + SAMPLES_PER_FRAME / 2) / SAMPLES_PER_FRAME
+                val validFrames = minOf(tier.commitFrames, remainingFrames)
+                runEncoderStep(validFrames)
+                pcmBuffer.remove(minOf(pcmBuffer.size, SAMPLES_PER_FRAME * validFrames))
             }
+            pcmBuffer.remove(pcmBuffer.size)
             pcec?.finish()
             finished = true
+            val finalText = processedTranscript(includeTail = true) ?: rawTranscript()
+            lastLiveTranscript = finalText
+            onLiveAvailable(finalText)
         }
 
-        fun rawTranscript(): String = decodeAsrRaw(frameIds, vocabulary, blankId)
+        fun rawTranscript(): String = decodeAsrRaw(frameIds, null, 0, vocabulary, blankId)
 
-        fun processedTranscript(includeTail: Boolean): String? =
-            pcec?.render(includeTail)?.takeIf(String::isNotBlank)
+        fun processedTranscript(includeTail: Boolean, includeOpenToken: Boolean = false): String? =
+            pcec?.render(includeTail, includeOpenToken)?.takeIf(String::isNotBlank)
 
-        private fun runEncoderStep(onRawAvailable: (String) -> Unit) {
+        fun liveTranscript(): String =
+            lastLiveTranscript.ifEmpty { computeCommittedLiveTranscript() }
+
+        private fun computeCommittedLiveTranscript(): String {
+            val raw = rawTranscript()
+            return processedTranscript(includeTail = true, includeOpenToken = true) ?: raw
+        }
+
+        private fun maybeRunSpeculativePreview(onLiveAvailable: (String) -> Unit) {
+            val newSamples = pcmBuffer.size - lastSpeculativeBufferSize
+            if (newSamples < SPECULATIVE_STEP_SAMPLES || pcmBuffer.size < SAMPLES_PER_FRAME) return
+            val nowMs = SystemClock.elapsedRealtime()
+            val minCooldownMs = maxOf(SPECULATIVE_MIN_INTERVAL_MS, lastSpeculativeDurationMs * 2)
+            if (nowMs - lastSpeculativeTimeMs < minCooldownMs) return
+
+            val startedMs = nowMs
+            val liveText = buildSpeculativeTranscript()
+            lastSpeculativeDurationMs = SystemClock.elapsedRealtime() - startedMs
+            lastSpeculativeTimeMs = SystemClock.elapsedRealtime()
+            lastSpeculativeBufferSize = pcmBuffer.size
+            lastLiveTranscript = liveText
+            onLiveAvailable(liveText)
+        }
+
+        private fun buildSpeculativeTranscript(): String {
+            val totalFrames = pcmBuffer.size / SAMPLES_PER_FRAME
+            if (totalFrames <= 0) return computeCommittedLiveTranscript()
+
+            var specFilterCache = filterCache
+            var specAttentionCache = attentionCache
+            val specIds = IntArray(totalFrames)
+            val specHidden = if (pcec != null) FloatArray(totalFrames * HIDDEN_SIZE) else null
+            var offsetSamples = 0
+            var remainingFrames = totalFrames
+            var writtenFrames = 0
+
+            while (remainingFrames > 0) {
+                val stepFrames = minOf(tier.commitFrames, remainingFrames)
+                val window = FloatArray(tier.pcmSamples)
+                pcmBuffer.copyRangeInto(offsetSamples, window, minOf(pcmBuffer.size - offsetSamples, window.size))
+                val outputs = module.execute(
+                    tier.method,
+                    EValue.from(Tensor.fromBlob(window, longArrayOf(1, window.size.toLong()))),
+                    EValue.from(Tensor.fromBlob(specFilterCache, longArrayOf(FILTER_CACHE_SIZE.toLong()))),
+                    EValue.from(Tensor.fromBlob(specAttentionCache, longArrayOf(ATTENTION_CACHE_SIZE.toLong())))
+                )
+                check(outputs.size == 4) {
+                    "ASR4ALL stream method returned ${outputs.size} outputs; expected logits, two caches, and hidden states."
+                }
+                val logits = outputs[0].toTensor().dataAsFloatArray
+                specFilterCache = outputs[1].toTensor().dataAsFloatArray
+                specAttentionCache = outputs[2].toTensor().dataAsFloatArray
+                val hidden = if (specHidden != null) outputs[3].toTensor().dataAsFloatArray else null
+                for (frame in 0 until stepFrames) {
+                    val base = frame * LOGIT_VOCAB_SIZE
+                    var bestToken = 0
+                    var bestScore = Float.NEGATIVE_INFINITY
+                    for (token in 0 until LOGIT_VOCAB_SIZE) {
+                        val score = logits[base + token]
+                        if (score > bestScore) {
+                            bestScore = score
+                            bestToken = token
+                        }
+                    }
+                    specIds[writtenFrames + frame] = bestToken
+                }
+                if (specHidden != null && hidden != null) {
+                    System.arraycopy(
+                        hidden,
+                        0,
+                        specHidden,
+                        writtenFrames * HIDDEN_SIZE,
+                        stepFrames * HIDDEN_SIZE
+                    )
+                }
+                offsetSamples += SAMPLES_PER_FRAME * stepFrames
+                remainingFrames -= stepFrames
+                writtenFrames += stepFrames
+            }
+
+            val raw = decodeAsrRaw(frameIds, specIds, writtenFrames, vocabulary, blankId)
+            val activePcec = pcec
+            return if (activePcec != null && specHidden != null) {
+                activePcec.renderWithSpeculative(specIds, specHidden, writtenFrames, blankId)
+                    .takeIf(String::isNotBlank) ?: raw
+            } else {
+                raw
+            }
+        }
+
+        private fun runEncoderStep(validFrames: Int) {
             val encoderStartedNs = SystemClock.elapsedRealtimeNanos()
             val pendingAudioMs = pcmBuffer.size * 1000L / 16_000L
             val window = FloatArray(tier.pcmSamples)
@@ -219,8 +362,8 @@ internal class Asr4AllMediumEngine private constructor(
             filterCache = outputs[1].toTensor().dataAsFloatArray
             attentionCache = outputs[2].toTensor().dataAsFloatArray
             val hidden = outputs[3].toTensor().dataAsFloatArray
-            val currentIds = IntArray(tier.commitFrames)
-            for (frame in 0 until tier.commitFrames) {
+            val currentIds = IntArray(validFrames)
+            for (frame in 0 until validFrames) {
                 val base = frame * LOGIT_VOCAB_SIZE
                 var bestToken = 0
                 var bestScore = Float.NEGATIVE_INFINITY
@@ -235,7 +378,7 @@ internal class Asr4AllMediumEngine private constructor(
             }
             currentIds.forEach(frameIds::add)
             val decodeStartedNs = SystemClock.elapsedRealtimeNanos()
-            val raw = decodeAsrRaw(frameIds, vocabulary, blankId)
+            val raw = rawTranscript()
             val decodedNs = SystemClock.elapsedRealtimeNanos()
             decodeSequence++
             val intervalMs = if (previousDecodeNs == 0L) -1L else
@@ -249,8 +392,7 @@ internal class Asr4AllMediumEngine private constructor(
                     "decoder_ms=${(decodedNs - decodeStartedNs) / 1_000_000L} " +
                     "publish_interval_ms=$intervalMs chars=${raw.length}"
             )
-            onRawAvailable(raw)
-            pcec?.accept(currentIds, hidden, currentIds.size, blankId)
+            pcec?.accept(currentIds, hidden, validFrames, blankId)
         }
     }
 
@@ -287,6 +429,22 @@ internal class Asr4AllMediumEngine private constructor(
         private var previousFrameId = -1
         private var consumedTokens = 0
         private var finished = false
+        private var initialSentenceStart = true
+
+        fun reset(sentenceStart: Boolean = true) {
+            ids.clear()
+            pauses.clear()
+            acoustic.clear()
+            slots.clear()
+            filterCache.fill(0f)
+            seenCache[0] = 0L
+            openToken = null
+            blankRun = 0
+            previousFrameId = -1
+            consumedTokens = 0
+            finished = false
+            initialSentenceStart = sentenceStart
+        }
 
         fun accept(frameIds: IntArray, hidden: FloatArray, validFrames: Int, encoderBlank: Int) {
             for (frame in 0 until validFrames) {
@@ -321,11 +479,125 @@ internal class Asr4AllMediumEngine private constructor(
             finished = true
         }
 
-        fun render(includeTail: Boolean): String {
+        fun render(includeTail: Boolean, includeOpenToken: Boolean = false): String {
             val visibleSlots = ArrayList<Int>(slots.size + if (includeTail) commit * 2 else 0)
             visibleSlots.addAll(slots)
-            if (includeTail) visibleSlots.addAll(readTailSlots())
-            return renderPcecSlots(metadata, vocabulary, blankId, control, visibleSlots)
+            if (includeTail) {
+                visibleSlots.addAll(
+                    readTailSlotsFrom(
+                        targetIds = ids,
+                        targetPauses = pauses,
+                        targetAcoustic = acoustic,
+                        pendingOpen = if (includeOpenToken) openToken else null,
+                        targetFilterCache = filterCache,
+                        targetSeenCache = seenCache,
+                        targetConsumedTokens = consumedTokens
+                    )
+                )
+            }
+            return renderPcecSlots(
+                metadata = metadata,
+                vocabulary = vocabulary,
+                blankId = blankId,
+                control = control,
+                slots = visibleSlots,
+                initialSentenceStart = initialSentenceStart
+            )
+        }
+
+        fun renderWithSpeculative(
+            specFrameIds: IntArray,
+            specHidden: FloatArray,
+            specValidFrames: Int,
+            encoderBlank: Int
+        ): String {
+            if (specValidFrames <= 0) return render(includeTail = true, includeOpenToken = true)
+
+            val tempIds = ArrayList(ids)
+            val tempPauses = ArrayList(pauses)
+            val tempAcoustic = ArrayList(acoustic)
+            val tempSlots = ArrayList(slots)
+            var tempFilterCache: FloatArray? = null
+            var tempSeenCache: LongArray? = null
+            var tempConsumed = consumedTokens
+            var tempOpen = openToken?.let {
+                OpenToken(it.id, it.hiddenSum.copyOf(), it.frameCount, it.leadingBlanks)
+            }
+            var tempPrevFrameId = previousFrameId
+            var tempBlankRun = blankRun
+
+            fun emitTempOpen(token: OpenToken) {
+                tempIds += token.id
+                tempAcoustic += FloatArray(HIDDEN_SIZE) { index ->
+                    (token.hiddenSum[index] / token.frameCount).toFloat()
+                }
+                tempPauses += PAUSE_THRESHOLDS.count { token.leadingBlanks >= it }
+            }
+
+            fun drainTemp() {
+                while (tempIds.size >= commit) {
+                    val activeFilter = tempFilterCache ?: filterCache.copyOf().also { tempFilterCache = it }
+                    val activeSeen = tempSeenCache ?: seenCache.copyOf().also { tempSeenCache = it }
+                    val stepResult = executeCommitStep(
+                        targetIds = tempIds,
+                        targetPauses = tempPauses,
+                        targetAcoustic = tempAcoustic,
+                        targetFilterCache = activeFilter,
+                        targetSeenCache = activeSeen,
+                        targetConsumedTokens = tempConsumed,
+                        outSlots = tempSlots
+                    )
+                    tempFilterCache = stepResult.first
+                    tempSeenCache = stepResult.second
+                    tempConsumed += commit
+                }
+            }
+
+            for (frame in 0 until specValidFrames) {
+                val token = specFrameIds[frame]
+                if (token != tempPrevFrameId && token != encoderBlank) {
+                    tempOpen?.let(::emitTempOpen)
+                    tempOpen = OpenToken(
+                        id = token,
+                        hiddenSum = DoubleArray(HIDDEN_SIZE) {
+                            specHidden[frame * HIDDEN_SIZE + it].toDouble()
+                        },
+                        frameCount = 1,
+                        leadingBlanks = tempBlankRun
+                    )
+                    tempBlankRun = 0
+                } else {
+                    val current = tempOpen
+                    if (current != null) {
+                        for (i in 0 until HIDDEN_SIZE) {
+                            current.hiddenSum[i] += specHidden[frame * HIDDEN_SIZE + i]
+                        }
+                        current.frameCount++
+                    }
+                }
+                tempPrevFrameId = token
+                if (token == encoderBlank) tempBlankRun++
+            }
+            drainTemp()
+
+            val tailSlots = readTailSlotsFrom(
+                targetIds = tempIds,
+                targetPauses = tempPauses,
+                targetAcoustic = tempAcoustic,
+                pendingOpen = tempOpen,
+                targetFilterCache = tempFilterCache ?: filterCache,
+                targetSeenCache = tempSeenCache ?: seenCache,
+                targetConsumedTokens = tempConsumed
+            )
+            tempSlots.addAll(tailSlots)
+            return renderPcecSlots(
+                metadata = metadata,
+                vocabulary = vocabulary,
+                blankId = blankId,
+                control = control,
+                slots = tempSlots,
+                initialSentenceStart = initialSentenceStart
+            )
         }
 
         private fun emitOpenToken(token: OpenToken) {
@@ -339,60 +611,107 @@ internal class Asr4AllMediumEngine private constructor(
 
         private fun drain() {
             while (ids.size >= commit) {
-                val inputIds = LongArray(commit) { i ->
-                    if (i < ids.size) ids[i].toLong() else metadata.getInt("pad_in").toLong()
-                }
-                val inputPauses = LongArray(commit) { i ->
-                    if (i < pauses.size && metadata.optBoolean("real_pause", false)) {
-                        pauses[i].toLong()
-                    } else {
-                        metadata.getInt("pause_blackout").toLong()
-                    }
-                }
-                val inputAcoustic = FloatArray(commit * HIDDEN_SIZE)
-                for (i in 0 until minOf(commit, acoustic.size)) {
-                    System.arraycopy(acoustic[i], 0, inputAcoustic, i * HIDDEN_SIZE, HIDDEN_SIZE)
-                }
-                val keep = FloatArray(commit)
-                val outputs = module.execute(
-                    method,
-                    EValue.from(Tensor.fromBlob(inputIds, longArrayOf(1, commit.toLong()))),
-                    EValue.from(Tensor.fromBlob(inputPauses, longArrayOf(1, commit.toLong()))),
-                    EValue.from(Tensor.fromBlob(inputAcoustic, longArrayOf(1, commit.toLong(), HIDDEN_SIZE.toLong()))),
-                    EValue.from(Tensor.fromBlob(keep, longArrayOf(1, commit.toLong()))),
-                    EValue.from(Tensor.fromBlob(filterCache, longArrayOf(1, PCEC_CACHE_SIZE.toLong()))),
-                    EValue.from(Tensor.fromBlob(seenCache, longArrayOf(1)))
+                val stepResult = executeCommitStep(
+                    targetIds = ids,
+                    targetPauses = pauses,
+                    targetAcoustic = acoustic,
+                    targetFilterCache = filterCache,
+                    targetSeenCache = seenCache,
+                    targetConsumedTokens = consumedTokens,
+                    outSlots = slots
                 )
-                check(outputs.size == 3) { "ASR4ALL PCEC returned an unexpected output contract." }
-                val resultSlots = outputs[0].toTensor().dataAsLongArray
-                val skip = minOf(2 * commit, maxOf(0, 2 * lookahead - 2 * consumedTokens))
-                for (i in skip until 2 * commit) slots.add(resultSlots[i].toInt())
-                filterCache = outputs[1].toTensor().dataAsFloatArray
-                seenCache = outputs[2].toTensor().dataAsLongArray
-                repeat(commit) {
-                    if (ids.isNotEmpty()) ids.removeAt(0)
-                    if (pauses.isNotEmpty()) pauses.removeAt(0)
-                    if (acoustic.isNotEmpty()) acoustic.removeAt(0)
-                }
+                filterCache = stepResult.first
+                seenCache = stepResult.second
                 consumedTokens += commit
             }
         }
 
-        private fun readTailSlots(): List<Int> {
-            val realCount = ids.size
+        private fun executeCommitStep(
+            targetIds: MutableList<Int>,
+            targetPauses: MutableList<Int>,
+            targetAcoustic: MutableList<FloatArray>,
+            targetFilterCache: FloatArray,
+            targetSeenCache: LongArray,
+            targetConsumedTokens: Int,
+            outSlots: MutableList<Int>
+        ): Pair<FloatArray, LongArray> {
             val inputIds = LongArray(commit) { i ->
-                if (i < realCount) ids[i].toLong() else metadata.getInt("pad_in").toLong()
+                if (i < targetIds.size) targetIds[i].toLong() else metadata.getInt("pad_in").toLong()
             }
             val inputPauses = LongArray(commit) { i ->
-                if (i < realCount && metadata.optBoolean("real_pause", false)) {
-                    pauses[i].toLong()
+                if (i < targetPauses.size && metadata.optBoolean("real_pause", false)) {
+                    targetPauses[i].toLong()
                 } else {
                     metadata.getInt("pause_blackout").toLong()
                 }
             }
             val inputAcoustic = FloatArray(commit * HIDDEN_SIZE)
-            for (i in 0 until realCount) {
-                System.arraycopy(acoustic[i], 0, inputAcoustic, i * HIDDEN_SIZE, HIDDEN_SIZE)
+            for (i in 0 until minOf(commit, targetAcoustic.size)) {
+                System.arraycopy(targetAcoustic[i], 0, inputAcoustic, i * HIDDEN_SIZE, HIDDEN_SIZE)
+            }
+            val keep = FloatArray(commit)
+            val outputs = module.execute(
+                method,
+                EValue.from(Tensor.fromBlob(inputIds, longArrayOf(1, commit.toLong()))),
+                EValue.from(Tensor.fromBlob(inputPauses, longArrayOf(1, commit.toLong()))),
+                EValue.from(Tensor.fromBlob(inputAcoustic, longArrayOf(1, commit.toLong(), HIDDEN_SIZE.toLong()))),
+                EValue.from(Tensor.fromBlob(keep, longArrayOf(1, commit.toLong()))),
+                EValue.from(Tensor.fromBlob(targetFilterCache, longArrayOf(1, PCEC_CACHE_SIZE.toLong()))),
+                EValue.from(Tensor.fromBlob(targetSeenCache, longArrayOf(1)))
+            )
+            check(outputs.size == 3) { "ASR4ALL PCEC returned an unexpected output contract." }
+            val resultSlots = outputs[0].toTensor().dataAsLongArray
+            val skip = minOf(2 * commit, maxOf(0, 2 * lookahead - 2 * targetConsumedTokens))
+            for (i in skip until 2 * commit) outSlots.add(resultSlots[i].toInt())
+            val nextFilter = outputs[1].toTensor().dataAsFloatArray
+            val nextSeen = outputs[2].toTensor().dataAsLongArray
+            repeat(commit) {
+                if (targetIds.isNotEmpty()) targetIds.removeAt(0)
+                if (targetPauses.isNotEmpty()) targetPauses.removeAt(0)
+                if (targetAcoustic.isNotEmpty()) targetAcoustic.removeAt(0)
+            }
+            return nextFilter to nextSeen
+        }
+
+        private fun readTailSlotsFrom(
+            targetIds: List<Int>,
+            targetPauses: List<Int>,
+            targetAcoustic: List<FloatArray>,
+            pendingOpen: OpenToken?,
+            targetFilterCache: FloatArray,
+            targetSeenCache: LongArray,
+            targetConsumedTokens: Int
+        ): List<Int> {
+            val baseCount = targetIds.size
+            val realCount = minOf(commit, baseCount + if (pendingOpen != null) 1 else 0)
+            val inputIds = LongArray(commit) { i ->
+                when {
+                    i < baseCount -> targetIds[i].toLong()
+                    i == baseCount && pendingOpen != null -> pendingOpen.id.toLong()
+                    else -> metadata.getInt("pad_in").toLong()
+                }
+            }
+            val useRealPause = metadata.optBoolean("real_pause", false)
+            val blackoutPause = metadata.getInt("pause_blackout").toLong()
+            val inputPauses = LongArray(commit) { i ->
+                when {
+                    !useRealPause -> blackoutPause
+                    i < baseCount -> targetPauses[i].toLong()
+                    i == baseCount && pendingOpen != null ->
+                        PAUSE_THRESHOLDS.count { pendingOpen.leadingBlanks >= it }.toLong()
+                    else -> blackoutPause
+                }
+            }
+            val inputAcoustic = FloatArray(commit * HIDDEN_SIZE)
+            for (i in 0 until baseCount) {
+                System.arraycopy(targetAcoustic[i], 0, inputAcoustic, i * HIDDEN_SIZE, HIDDEN_SIZE)
+            }
+            if (pendingOpen != null && baseCount < commit) {
+                val offset = baseCount * HIDDEN_SIZE
+                val count = pendingOpen.frameCount.toDouble()
+                for (j in 0 until HIDDEN_SIZE) {
+                    inputAcoustic[offset + j] = (pendingOpen.hiddenSum[j] / count).toFloat()
+                }
             }
             val keep = FloatArray(commit)
             val outputs = module.execute(
@@ -402,13 +721,17 @@ internal class Asr4AllMediumEngine private constructor(
                 EValue.from(Tensor.fromBlob(inputAcoustic, longArrayOf(1, commit.toLong(), HIDDEN_SIZE.toLong()))),
                 EValue.from(Tensor.fromBlob(keep, longArrayOf(1, commit.toLong()))),
                 EValue.from(Tensor.fromBlob(longArrayOf(realCount.toLong()), longArrayOf())),
-                EValue.from(Tensor.fromBlob(filterCache, longArrayOf(1, PCEC_CACHE_SIZE.toLong()))),
-                EValue.from(Tensor.fromBlob(seenCache, longArrayOf(1)))
+                EValue.from(Tensor.fromBlob(targetFilterCache, longArrayOf(1, PCEC_CACHE_SIZE.toLong()))),
+                EValue.from(Tensor.fromBlob(targetSeenCache, longArrayOf(1)))
             )
             val resultSlots = outputs[0].toTensor().dataAsLongArray
-            val valid = 2 * lookahead + 2 * realCount + 1
-            val skip = maxOf(0, 2 * lookahead - 2 * consumedTokens)
-            return resultSlots.slice(skip until valid).map(Long::toInt)
+            val valid = minOf(resultSlots.size, 2 * lookahead + 2 * realCount + 1)
+            val skip = maxOf(0, 2 * lookahead - 2 * targetConsumedTokens)
+            return if (skip < valid) {
+                resultSlots.slice(skip until valid).map(Long::toInt)
+            } else {
+                emptyList()
+            }
         }
     }
 
@@ -425,8 +748,17 @@ internal class Asr4AllMediumEngine private constructor(
         }
 
         fun copyInto(destination: FloatArray, count: Int) {
-            val copyCount = minOf(count, size, destination.size)
-            if (copyCount > 0) System.arraycopy(values, 0, destination, 0, copyCount)
+            copyRangeInto(0, destination, count)
+        }
+
+        fun copyRangeInto(sourceOffset: Int, destination: FloatArray, count: Int) {
+            val available = (size - sourceOffset).coerceAtLeast(0)
+            val copyCount = minOf(count, available, destination.size)
+            if (copyCount > 0) System.arraycopy(values, sourceOffset, destination, 0, copyCount)
+        }
+
+        fun clear() {
+            size = 0
         }
 
         fun remove(count: Int) {
@@ -453,12 +785,25 @@ private data class Asr4AllPcecWord(
     var punctuation: String
 )
 
-private fun decodeAsrRaw(frameIds: List<Int>, vocabulary: Array<String>, blankId: Int): String {
+private fun decodeAsrRaw(
+    frameIds: List<Int>,
+    tailIds: IntArray?,
+    tailLength: Int,
+    vocabulary: Array<String>,
+    blankId: Int
+): String {
     val result = StringBuilder()
     var previous = -1
     frameIds.forEach { id ->
         if (id != previous && id != blankId && id in vocabulary.indices) result.append(vocabulary[id])
         previous = id
+    }
+    if (tailIds != null) {
+        for (i in 0 until tailLength) {
+            val id = tailIds[i]
+            if (id != previous && id != blankId && id in vocabulary.indices) result.append(vocabulary[id])
+            previous = id
+        }
     }
     return result.toString().trim().replace(Regex("\\s+"), " ")
 }
@@ -468,7 +813,8 @@ private fun renderPcecSlots(
     vocabulary: Array<String>,
     blankId: Int,
     control: JSONObject,
-    slots: List<Int>
+    slots: List<Int>,
+    initialSentenceStart: Boolean = true
 ): String {
     val capId = control.getInt("cap")
     val allCapsId = control.getInt("allcaps")
@@ -501,7 +847,7 @@ private fun renderPcecSlots(
             }
         }
     }
-    var sentenceStart = true
+    var sentenceStart = initialSentenceStart
     return words.mapNotNull { word ->
         var text = word.pieces.joinToString("").trim()
         if (text.isEmpty()) return@mapNotNull null

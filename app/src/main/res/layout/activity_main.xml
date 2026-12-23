@@ -29,6 +29,14 @@
             android:textSize="32sp"
             android:textStyle="bold" />
 
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnChangeInputMethod"
+            style="@style/Widget.Material3.Button.OutlinedButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:text="@string/btn_change_input_method" />
+
         <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -198,11 +206,10 @@
 
                 <TextView
                     android:id="@+id/previewResizeHandle"
-                    android:layout_width="wrap_content"
-                    android:layout_height="40dp"
-                    android:layout_gravity="top|center_horizontal"
-                    android:layout_marginTop="3dp"
-                    android:alpha="0.82"
+                    android:layout_width="match_parent"
+                    android:layout_height="36dp"
+                    android:layout_gravity="top"
+                    android:alpha="0.88"
                     android:background="?attr/colorPrimary"
                     android:gravity="center"
                     android:paddingStart="16dp"
@@ -210,6 +217,7 @@
                     android:text="@string/preview_drag_resize"
                     android:textColor="?attr/colorOnPrimary"
                     android:textSize="13sp"
+                    android:textStyle="bold"
                     android:visibility="gone" />
             </FrameLayout>
         </com.google.android.material.card.MaterialCardView>
@@ -275,18 +283,10 @@
                 android:orientation="vertical"
                 android:padding="18dp">
 
-                <TextView
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:text="@string/voice_typing_hint"
-                    android:textColor="?attr/colorOnSurfaceVariant"
-                    android:textSize="13sp" />
-
                 <com.google.android.material.materialswitch.MaterialSwitch
                     android:id="@+id/voicePcecSwitch"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="12dp"
                     android:text="@string/voice_pcec_setting"
                     android:textColor="?attr/colorOnSurface" />
 
@@ -294,6 +294,7 @@
                     android:id="@+id/voiceVadSwitch"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
                     android:text="@string/voice_vad_setting"
                     android:textColor="?attr/colorOnSurface" />
 

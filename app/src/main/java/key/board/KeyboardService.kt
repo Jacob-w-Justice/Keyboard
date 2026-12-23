@@ -29,7 +29,6 @@ import android.view.ViewGroup
 import android.view.Window
 import android.util.TypedValue
 import android.view.inputmethod.EditorInfo
-import android.view.inputmethod.ExtractedTextRequest
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -83,14 +82,9 @@ class KeyboardService : InputMethodService() {
     private var voiceTypingController: VoiceTypingController? = null
     private var voiceTypingStarting = false
     private var voiceTypingActive = false
-    private var voiceRawTranscript = ""
-    private var voiceFrozenPrefixLength = 0
-    private var voiceSegmentText = ""
-    private var voiceExpectedSelectionStart: Int? = null
-    private var voiceExpectedSelectionEnd: Int? = null
-    private var voiceSegmentActive = false
-    private var voiceDetachedAwaitingRaw = false
-    private var voiceMicKey: TextView? = null
+    private var voiceComposingActive = false
+    private var voiceUtteranceGeneration = 0
+    private var voiceMicView: VoiceWaveformView? = null
     private var lastBottomPadding = -1
     private val keyHeight: Int
         get() = themePreferences.getInt(
@@ -194,6 +188,11 @@ class KeyboardService : InputMethodService() {
 
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
+        if (voiceTypingActive || voiceTypingStarting) {
+            voiceComposingActive = false
+            voiceUtteranceGeneration = voiceTypingController?.resetUtterance(shouldCapitalizeAtCursor())
+                ?: (voiceUtteranceGeneration + 1)
+        }
         if (!restarting) {
             currentMode = Mode.LETTERS
             isShifted = false
@@ -202,9 +201,58 @@ class KeyboardService : InputMethodService() {
         }
     }
 
+    override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
+        super.onStartInputView(info, restarting)
+        renderKeyboard()
+    }
+
+    override fun onUpdateSelection(
+        oldSelStart: Int,
+        oldSelEnd: Int,
+        newSelStart: Int,
+        newSelEnd: Int,
+        candidatesStart: Int,
+        candidatesEnd: Int
+    ) {
+        super.onUpdateSelection(
+            oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd
+        )
+        if (voiceTypingActive) {
+            if (voiceComposingActive) {
+                val composingCleared = candidatesStart < 0 || candidatesEnd <= candidatesStart
+                val selectionMoved = newSelStart != newSelEnd || newSelStart != candidatesEnd
+                if (composingCleared || selectionMoved) {
+                    onVoiceCursorOrEditOccurred()
+                }
+            } else if (oldSelStart != newSelStart || oldSelEnd != newSelEnd) {
+                voiceUtteranceGeneration = voiceTypingController?.resetUtterance(shouldCapitalizeAtCursor())
+                    ?: (voiceUtteranceGeneration + 1)
+            }
+        }
+    }
+
+    override fun onFinishInputView(finishingInput: Boolean) {
+        super.onFinishInputView(finishingInput)
+        stopVoiceTyping()
+    }
+
+    override fun onWindowHidden() {
+        super.onWindowHidden()
+        stopVoiceTyping()
+    }
+
+    private fun stopVoiceTyping() {
+        if (voiceTypingStarting || voiceTypingActive || voiceTypingController != null) {
+            voiceTypingController?.stop()
+            voiceTypingStarting = false
+            voiceTypingActive = false
+            updateVoiceMicState()
+        }
+    }
+
     private fun renderKeyboard() {
         val container = keyboardContainer ?: return
-        voiceMicKey = null
+        voiceMicView = null
         container.removeAllViews()
         keyViews.clear()
 
@@ -238,16 +286,37 @@ class KeyboardService : InputMethodService() {
             )
         }
         row.addView(View(this), LinearLayout.LayoutParams(0, dp(keyHeight), 7.4f))
-        addKey(
-            row,
-            if (voiceTypingActive) "≈" else "∿",
-            1.3f,
-            isFunctionKey = true,
-            isHighlighted = true
-        ) {
-            toggleVoiceTyping()
+
+        val voiceView = VoiceWaveformView(this).apply {
+            textColor = readableTextColor(brightestKeyColor())
+            background = createKeyBackground(isFunctionKey = true, isHighlighted = true)
+            isClickable = true
+            isFocusable = false
+            isVoiceActive = voiceTypingActive
+            setOnTouchListener { v, event ->
+                when (event.action) {
+                    MotionEvent.ACTION_DOWN -> {
+                        v.isPressed = true
+                        triggerFeedback(v)
+                        toggleVoiceTyping()
+                        true
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        v.isPressed = false
+                        v.performClick()
+                        true
+                    }
+                    MotionEvent.ACTION_CANCEL -> {
+                        v.isPressed = false
+                        true
+                    }
+                    else -> false
+                }
+            }
         }
-        voiceMicKey = row.getChildAt(row.childCount - 1) as? TextView
+        val params = LinearLayout.LayoutParams(0, dp(keyHeight), 1.3f)
+        row.addView(voiceView, params)
+        voiceMicView = voiceView
         parent.addView(row, rowLayoutParams())
     }
 
@@ -637,9 +706,7 @@ class KeyboardService : InputMethodService() {
 
     private fun toggleVoiceTyping() {
         if (voiceTypingStarting || voiceTypingActive) {
-            voiceTypingController?.stop()
-            voiceTypingStarting = false
-            updateVoiceMicLabel("∿")
+            stopVoiceTyping()
             return
         }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -652,64 +719,72 @@ class KeyboardService : InputMethodService() {
         }
 
         resetVoiceTranscriptTracking()
+        val initialSentenceStart = shouldCapitalizeAtCursor()
         voiceTypingStarting = true
         voiceTypingController = VoiceTypingController(applicationContext).also { controller ->
-            controller.start(object : VoiceTypingController.Listener {
-                override fun onStarted() = repeatHandler.post {
-                    voiceTypingStarting = false
-                    voiceTypingActive = true
-                    updateVoiceMicLabel("∿")
-                }.let { }
+            controller.start(
+                listener = object : VoiceTypingController.Listener {
+                    override fun onStarted() = repeatHandler.post {
+                        voiceTypingStarting = false
+                        voiceTypingActive = true
+                        voiceMicView?.isVoiceActive = true
+                    }.let { }
 
-                override fun onAmplitude(level: Float) = repeatHandler.post {
-                    if (voiceTypingActive) {
-                        updateVoiceMicLabel(
-                            when {
-                                level > 0.18f -> "≋"
-                                level > 0.07f -> "≈"
-                                level > 0.025f -> "∼"
-                                else -> "∿"
+                    override fun onAmplitude(level: Float) = repeatHandler.post {
+                        if (voiceTypingActive) {
+                            voiceMicView?.setAmplitude(level)
+                        }
+                    }.let { }
+
+                    override fun onRawPartial(generation: Int, text: String) =
+                        postVoiceTranscript(generation, text)
+
+                    override fun onProcessedPartial(generation: Int, text: String) =
+                        postVoiceTranscript(generation, text)
+
+                    override fun onFinished(generation: Int, text: String) = repeatHandler.post {
+                        voiceTypingStarting = false
+                        voiceTypingActive = false
+                        voiceMicView?.isVoiceActive = false
+                        if (generation == voiceUtteranceGeneration) {
+                            finishVoiceTranscript(text)
+                        } else {
+                            if (voiceComposingActive) {
+                                currentInputConnection?.finishComposingText()
                             }
-                        )
-                    }
-                }.let { }
+                            resetVoiceTranscriptTracking()
+                        }
+                        controller.release()
+                        if (voiceTypingController === controller) voiceTypingController = null
+                    }.let { }
 
-                override fun onRawPartial(text: String) = postVoiceTranscript(text, "raw")
-
-                override fun onProcessedPartial(text: String) = postVoiceTranscript(text, "pcec")
-
-                override fun onFinished(text: String) = repeatHandler.post {
-                    voiceTypingStarting = false
-                    voiceTypingActive = false
-                    updateVoiceMicLabel("∿")
-                    finishVoiceTranscript(text)
-                    controller.release()
-                    if (voiceTypingController === controller) voiceTypingController = null
-                }.let { }
-
-                override fun onError(message: String) = repeatHandler.post {
-                    voiceTypingStarting = false
-                    voiceTypingActive = false
-                    updateVoiceMicLabel("∿")
-                    resetVoiceTranscriptTracking()
-                    controller.release()
-                    if (voiceTypingController === controller) voiceTypingController = null
-                    Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show()
-                }.let { }
-            })
+                    override fun onError(message: String) = repeatHandler.post {
+                        voiceTypingStarting = false
+                        voiceTypingActive = false
+                        voiceMicView?.isVoiceActive = false
+                        resetVoiceTranscriptTracking()
+                        controller.release()
+                        if (voiceTypingController === controller) voiceTypingController = null
+                        Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show()
+                    }.let { }
+                },
+                initialSentenceStart = initialSentenceStart
+            )
         }
     }
 
-    private fun postVoiceTranscript(text: String, stage: String) {
+    private fun postVoiceTranscript(generation: Int, text: String) {
         val callbackNs = SystemClock.elapsedRealtimeNanos()
         repeatHandler.post {
+            if (generation != voiceUtteranceGeneration) return@post
+            if (!voiceTypingActive && !voiceTypingStarting) return@post
             val handlerDelayMs = (SystemClock.elapsedRealtimeNanos() - callbackNs) / 1_000_000L
             val connection = currentInputConnection ?: return@post
             val updateStartedNs = SystemClock.elapsedRealtimeNanos()
-            applyVoiceTranscript(connection, text, stage)
+            applyVoiceTranscript(connection, text)
             Log.d(
                 "VoiceASRLatency",
-                "event=inputconnection stage=$stage queue_ms=$handlerDelayMs " +
+                "event=inputconnection queue_ms=$handlerDelayMs " +
                     "call_ms=${(SystemClock.elapsedRealtimeNanos() - updateStartedNs) / 1_000_000L} " +
                     "chars=${text.length}"
             )
@@ -718,130 +793,55 @@ class KeyboardService : InputMethodService() {
 
     private fun applyVoiceTranscript(
         connection: android.view.inputmethod.InputConnection,
-        text: String,
-        stage: String
+        text: String
     ) {
-        val previousRaw = voiceRawTranscript
-        val isRaw = stage == "raw"
-        val canReviseCurrentSegment = voiceSegmentIsStillAtCursor(connection)
-
-        if (voiceSegmentActive && !canReviseCurrentSegment) {
-            voiceFrozenPrefixLength = previousRaw.length
-            voiceSegmentActive = false
-            voiceSegmentText = ""
-            voiceExpectedSelectionStart = null
-            voiceExpectedSelectionEnd = null
-            voiceDetachedAwaitingRaw = true
-        }
-
-        if (isRaw) {
-            voiceRawTranscript = text
-            voiceDetachedAwaitingRaw = false
-        } else if (voiceDetachedAwaitingRaw) {
-            return
-        }
-
-        val base = voiceFrozenPrefixLength.coerceAtMost(text.length)
-        val replacement = text.substring(base)
-        if (voiceSegmentActive && canReviseCurrentSegment) {
-            if (!isRaw && text.length < voiceFrozenPrefixLength) return
-            replaceVoiceSegment(connection, replacement)
-        } else if (replacement.isNotEmpty()) {
-            insertVoiceSegment(connection, replacement)
-        }
+        if (text.isEmpty()) return
+        connection.setComposingText(text, 1)
+        voiceComposingActive = true
     }
 
     private fun finishVoiceTranscript(text: String) {
         val connection = currentInputConnection
         if (connection != null) {
-            if (voiceSegmentActive && voiceSegmentIsStillAtCursor(connection)) {
-                val base = voiceFrozenPrefixLength.coerceAtMost(text.length)
-                replaceVoiceSegment(connection, text.substring(base))
-            } else {
-                if (voiceSegmentActive) voiceFrozenPrefixLength = voiceRawTranscript.length
-                val base = voiceFrozenPrefixLength.coerceAtMost(text.length)
-                val remaining = text.substring(base)
-                if (remaining.isNotEmpty()) connection.commitText(remaining, 1)
+            if (text.isNotEmpty()) {
+                connection.commitText(text, 1)
+            } else if (voiceComposingActive) {
+                connection.finishComposingText()
             }
         }
         resetVoiceTranscriptTracking()
     }
 
-    private fun insertVoiceSegment(
-        connection: android.view.inputmethod.InputConnection,
-        text: String
-    ) {
-        if (text.isEmpty()) return
-        val before = readVoiceSelection(connection)
-        connection.commitText(text, 1)
-        voiceSegmentText = text
-        voiceSegmentActive = true
-        trackVoiceSelection(connection, before?.first?.plus(text.length))
+    private fun onVoiceCursorOrEditOccurred() {
+        if (!voiceTypingActive && !voiceTypingStarting) return
+        val connection = currentInputConnection
+        if (voiceComposingActive) {
+            connection?.finishComposingText()
+            voiceComposingActive = false
+        }
+        voiceUtteranceGeneration = voiceTypingController?.resetUtterance(shouldCapitalizeAtCursor())
+            ?: (voiceUtteranceGeneration + 1)
     }
 
-    private fun replaceVoiceSegment(
-        connection: android.view.inputmethod.InputConnection,
-        text: String
-    ) {
-        val end = voiceExpectedSelectionEnd ?: return
-        // The tracked selection is the collapsed caret after the provisional segment.
-        // Replace the segment immediately before that caret, not the empty caret range.
-        val start = end - voiceSegmentText.length
-        if (start < 0) return
-        connection.setSelection(start, end)
-        connection.commitText(text, 1)
-        voiceSegmentText = text
-        voiceSegmentActive = text.isNotEmpty()
-        trackVoiceSelection(connection, start + text.length)
-    }
-
-    private fun voiceSegmentIsStillAtCursor(
-        connection: android.view.inputmethod.InputConnection
-    ): Boolean {
-        if (!voiceSegmentActive) return false
-        val expectedStart = voiceExpectedSelectionStart ?: return false
-        val expectedEnd = voiceExpectedSelectionEnd ?: return false
-        val selection = readVoiceSelection(connection) ?: return false
-        if (selection.first != expectedStart || selection.second != expectedEnd ||
-            selection.first != selection.second
-        ) return false
-        val precedingText = connection.getTextBeforeCursor(voiceSegmentText.length, 0)?.toString()
-            ?: return false
-        return precedingText == voiceSegmentText
-    }
-
-    private fun readVoiceSelection(
-        connection: android.view.inputmethod.InputConnection
-    ): Pair<Int, Int>? {
-        val extracted = connection.getExtractedText(ExtractedTextRequest(), 0) ?: return null
-        if (extracted.selectionStart < 0 || extracted.selectionEnd < 0) return null
-        return extracted.selectionStart to extracted.selectionEnd
-    }
-
-    private fun trackVoiceSelection(
-        connection: android.view.inputmethod.InputConnection,
-        fallbackCursor: Int?
-    ) {
-        val selection = readVoiceSelection(connection)
-        voiceExpectedSelectionStart = selection?.first ?: fallbackCursor
-        voiceExpectedSelectionEnd = selection?.second ?: fallbackCursor
+    private fun shouldCapitalizeAtCursor(): Boolean {
+        val before = currentInputConnection?.getTextBeforeCursor(64, 0)?.toString() ?: return true
+        val trimmedSpaces = before.trimEnd(' ', '\t')
+        if (trimmedSpaces.isEmpty()) return true
+        val lastChar = trimmedSpaces.last()
+        return lastChar == '.' || lastChar == '?' || lastChar == '!' || lastChar == '\n' || lastChar == '\r'
     }
 
     private fun resetVoiceTranscriptTracking() {
-        voiceRawTranscript = ""
-        voiceFrozenPrefixLength = 0
-        voiceSegmentText = ""
-        voiceExpectedSelectionStart = null
-        voiceExpectedSelectionEnd = null
-        voiceSegmentActive = false
-        voiceDetachedAwaitingRaw = false
+        voiceComposingActive = false
+        voiceUtteranceGeneration = 0
     }
 
-    private fun updateVoiceMicLabel(label: String) {
-        voiceMicKey?.text = label
+    private fun updateVoiceMicState() {
+        voiceMicView?.isVoiceActive = voiceTypingActive
     }
 
     private fun doBackspace() {
+        onVoiceCursorOrEditOccurred()
         val conn = currentInputConnection ?: return
         val selected = conn.getSelectedText(0)
         if (!selected.isNullOrEmpty()) {
@@ -855,12 +855,24 @@ class KeyboardService : InputMethodService() {
     }
 
     private fun commitText(text: String) {
+        onVoiceCursorOrEditOccurred()
         currentInputConnection?.commitText(text, 1)
     }
 
+    private fun shouldForceReturnKey(info: EditorInfo?): Boolean {
+        val pkg = info?.packageName ?: return false
+        return pkg == "com.google.android.apps.messaging" ||
+               pkg == "com.google.android.messaging"
+    }
+
     private fun handleEnterAction() {
+        onVoiceCursorOrEditOccurred()
         val conn = currentInputConnection ?: return
         val info = currentInputEditorInfo
+        if (shouldForceReturnKey(info)) {
+            conn.commitText("\n", 1)
+            return
+        }
         val action = info?.imeOptions?.and(EditorInfo.IME_MASK_ACTION)
         if ((action != null) &&
             (action != EditorInfo.IME_ACTION_NONE) &&
@@ -874,6 +886,9 @@ class KeyboardService : InputMethodService() {
 
     private fun getActionLabel(): String {
         val info = currentInputEditorInfo ?: return "⏎"
+        if (shouldForceReturnKey(info)) {
+            return "⏎"
+        }
         return when (info.imeOptions and EditorInfo.IME_MASK_ACTION) {
             EditorInfo.IME_ACTION_SEARCH -> "search"
             EditorInfo.IME_ACTION_SEND -> "send"

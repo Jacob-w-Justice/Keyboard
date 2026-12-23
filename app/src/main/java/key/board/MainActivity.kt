@@ -51,6 +51,10 @@ class MainActivity : AppCompatActivity() {
             voiceSettings.edit { putBoolean(VoiceTypingSettings.KEY_VAD_ENABLED, enabled) }
         }
 
+        findViewById<View>(R.id.btnChangeInputMethod).setOnClickListener {
+            startActivity(Intent(android.provider.Settings.ACTION_INPUT_METHOD_SETTINGS))
+        }
+
         if (intent.getBooleanExtra(EXTRA_REQUEST_AUDIO_PERMISSION, false)) {
             requestAudioPermission()
         }
@@ -116,14 +120,24 @@ class MainActivity : AppCompatActivity() {
         val previewFrame = findViewById<View>(R.id.keyboardPreviewFrame)
         val previewEditButton = findViewById<View>(R.id.previewResizeButton)
         val previewResizeHandle = findViewById<View>(R.id.previewResizeHandle)
+
+        fun enterResizeMode() {
+            previewEditButton.visibility = View.GONE
+            previewResizeHandle.visibility = View.VISIBLE
+        }
+
         preview.setOnClickListener {
             if (previewResizeHandle.visibility != View.VISIBLE) {
                 previewEditButton.visibility = View.VISIBLE
             }
         }
+        preview.setOnLongClickListener { v ->
+            v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+            enterResizeMode()
+            true
+        }
         previewEditButton.setOnClickListener {
-            previewEditButton.visibility = View.GONE
-            previewResizeHandle.visibility = View.VISIBLE
+            enterResizeMode()
         }
 
         var dragStartY = 0f
@@ -139,14 +153,15 @@ class MainActivity : AppCompatActivity() {
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    val upwardDeltaDp = ((dragStartY - event.rawY) /
-                        resources.displayMetrics.density).toInt()
-                    if (kotlin.math.abs(upwardDeltaDp) > 1) didResize = true
-                    if (didResize) {
-                        preview.previewKeyHeightDp = (dragStartHeight + upwardDeltaDp).coerceIn(
-                            KeyboardThemePreferences.MIN_KEY_HEIGHT_DP,
-                            KeyboardThemePreferences.MAX_KEY_HEIGHT_DP
-                        )
+                    val deltaYPixels = dragStartY - event.rawY
+                    val deltaKeyHeightDp = kotlin.math.round(deltaYPixels / (6f * resources.displayMetrics.density)).toInt()
+                    if (kotlin.math.abs(deltaKeyHeightDp) >= 1) didResize = true
+                    val newHeightDp = (dragStartHeight + deltaKeyHeightDp).coerceIn(
+                        KeyboardThemePreferences.MIN_KEY_HEIGHT_DP,
+                        KeyboardThemePreferences.MAX_KEY_HEIGHT_DP
+                    )
+                    if (newHeightDp != preview.previewKeyHeightDp) {
+                        preview.previewKeyHeightDp = newHeightDp
                         previewFrame.requestLayout()
                     }
                     true
@@ -216,28 +231,7 @@ class MainActivity : AppCompatActivity() {
         val scrollView = findViewById<ScrollView>(R.id.main)
         scrollView.post {
             scrollView.smoothScrollTo(0, panel.top.coerceAtLeast(0))
-            flashVoicePanel(panel, flashesRemaining = 2)
         }
-    }
-
-    private fun flashVoicePanel(panel: View, flashesRemaining: Int) {
-        if (flashesRemaining <= 0) {
-            panel.alpha = 1f
-            return
-        }
-        panel.animate().cancel()
-        panel.alpha = 1f
-        panel.animate()
-            .alpha(0.48f)
-            .setDuration(180)
-            .withEndAction {
-                panel.animate()
-                    .alpha(1f)
-                    .setDuration(180)
-                    .withEndAction { flashVoicePanel(panel, flashesRemaining - 1) }
-                    .start()
-            }
-            .start()
     }
 
     private fun requestAudioPermission() {

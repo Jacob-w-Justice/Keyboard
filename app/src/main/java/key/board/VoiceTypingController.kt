@@ -8,13 +8,15 @@ import android.os.SystemClock
 import android.util.Log
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.floor
 import kotlin.math.max
 
 /**
- * Captures mono PCM16 on a worker thread, converts to the encoder's 16 kHz float PCM,
- * and streams it into the bundled ASR4ALL Medium ExecuTorch module.
+ * Captures mono PCM16 on a dedicated producer thread, resamples to 16 kHz float PCM,
+ * and streams it via a thread-safe queue into the bundled ASR4ALL Medium ExecuTorch worker.
  */
 internal class VoiceTypingController(
     private val context: android.content.Context
@@ -22,62 +24,141 @@ internal class VoiceTypingController(
     interface Listener {
         fun onStarted()
         fun onAmplitude(level: Float)
-        fun onRawPartial(text: String)
-        fun onProcessedPartial(text: String)
-        fun onFinished(text: String)
+        fun onRawPartial(generation: Int, text: String)
+        fun onProcessedPartial(generation: Int, text: String)
+        fun onFinished(generation: Int, text: String)
         fun onError(message: String)
     }
 
     private val worker: ExecutorService = Executors.newSingleThreadExecutor()
     private val stopRequested = AtomicBoolean(false)
+    private val requestedGeneration = AtomicInteger(0)
+    @Volatile private var requestedSentenceStart = true
     @Volatile private var recorder: AudioRecord? = null
     @Volatile private var running = false
 
-    fun start(listener: Listener) {
+    fun resetUtterance(sentenceStart: Boolean): Int {
+        requestedSentenceStart = sentenceStart
+        return requestedGeneration.incrementAndGet()
+    }
+
+    fun start(listener: Listener, initialSentenceStart: Boolean = true) {
         check(!running) { "Voice typing is already active." }
         running = true
         stopRequested.set(false)
-        worker.execute {
-            var engine: Asr4AllMediumEngine? = null
-            var activeRecorder: AudioRecord? = null
+        requestedSentenceStart = initialSentenceStart
+        val startGeneration = requestedGeneration.get()
+
+        val pcmQueue = LinkedBlockingQueue<FloatArray>()
+        var audioThread: Thread? = null
+        var activeRecorder: AudioRecord? = null
+
+        audioThread = Thread({
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)
             try {
-                val pcecEnabled = VoiceTypingSettings.pcecEnabled(context)
-                val vadEnabled = VoiceTypingSettings.vadEnabled(context)
-                val activeEngine = Asr4AllMediumEngine.load(context, pcecEnabled, vadEnabled)
-                engine = activeEngine
-                if (stopRequested.get()) {
-                    listener.onFinished("")
-                    return@execute
-                }
                 val initialized = createRecorder()
                 activeRecorder = initialized.first
                 val sampleRate = initialized.second
                 recorder = activeRecorder
                 activeRecorder.startRecording()
-                check(activeRecorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                    "Android did not start microphone capture."
+                if (activeRecorder.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                    return@Thread
+                }
+
+                val resampler = StreamingResampler(sampleRate, TARGET_SAMPLE_RATE)
+                val readBuffer = ShortArray(max(320, sampleRate / 50))
+                val pcmFloats = FloatArray(readBuffer.size)
+
+                while (!stopRequested.get() && activeRecorder?.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                    val count = activeRecorder?.read(readBuffer, 0, readBuffer.size, AudioRecord.READ_BLOCKING) ?: -1
+                    if (count < 0) {
+                        if (!stopRequested.get()) {
+                            // error reading
+                        }
+                        break
+                    }
+                    if (count == 0) continue
+                    var peak = 0f
+                    for (i in 0 until count) {
+                        val sample = readBuffer[i] / 32768f
+                        pcmFloats[i] = sample
+                        peak = max(peak, kotlin.math.abs(sample))
+                    }
+                    val currentPeak = peak
+                    if (running) {
+                        try {
+                            listener.onAmplitude(currentPeak)
+                        } catch (_: Throwable) {}
+                    }
+                    val resampled = resampler.append(pcmFloats, count)
+                    for (block in resampled) {
+                        pcmQueue.offer(block)
+                    }
+                }
+            } catch (t: Throwable) {
+                if (!stopRequested.get()) {
+                    try {
+                        listener.onError(t.message ?: t.javaClass.simpleName)
+                    } catch (_: Throwable) {}
+                }
+            } finally {
+                pcmQueue.offer(FloatArray(0)) // sentinel
+            }
+        }, "ASR-AudioProducer").also { it.start() }
+
+        worker.execute {
+            var engine: Asr4AllMediumEngine? = null
+            var activeGeneration = startGeneration
+            try {
+                val pcecEnabled = VoiceTypingSettings.pcecEnabled(context)
+                val vadEnabled = VoiceTypingSettings.vadEnabled(context)
+                val activeEngine = Asr4AllMediumEngine.load(context, pcecEnabled, vadEnabled)
+                engine = activeEngine
+                if (!requestedSentenceStart) {
+                    activeEngine.resetSession(sentenceStart = false)
+                }
+                if (stopRequested.get()) {
+                    listener.onFinished(requestedGeneration.get(), "")
+                    return@execute
+                }
+
+                var attempts = 0
+                while (recorder == null && !stopRequested.get() && attempts < 50) {
+                    Thread.sleep(20)
+                    attempts++
+                }
+                if (recorder == null && !stopRequested.get()) {
+                    error("Android did not start microphone capture.")
                 }
                 listener.onStarted()
 
-                var lastAudioReadNs = SystemClock.elapsedRealtimeNanos()
-                fun publishRaw(text: String) {
-                    val nowNs = SystemClock.elapsedRealtimeNanos()
-                    Log.d(
-                        "VoiceASRLatency",
-                        "event=raw_callback audio_read_to_callback_ms=" +
-                            "${(nowNs - lastAudioReadNs) / 1_000_000L} chars=${text.length}"
-                    )
-                    listener.onRawPartial(text)
+                var lastPublishedLiveText = ""
+                var vadSamples = 0
+                var vadHasDetectedSpeech = false
+
+                fun syncUtteranceReset() {
+                    val targetGen = requestedGeneration.get()
+                    if (targetGen != activeGeneration) {
+                        activeEngine.resetSession(requestedSentenceStart)
+                        activeGeneration = targetGen
+                        lastPublishedLiveText = ""
+                        vadSamples = 0
+                    }
+                }
+
+                fun publishLive(liveText: String) {
+                    if (liveText.isNotBlank() && liveText != lastPublishedLiveText) {
+                        lastPublishedLiveText = liveText
+                        listener.onProcessedPartial(activeGeneration, liveText)
+                    }
                 }
                 fun sendToAsr(samples: FloatArray) {
-                    val transcript = activeEngine.accept(samples, ::publishRaw)
-                    transcript.processed?.let(listener::onProcessedPartial)
+                    activeEngine.accept(samples, ::publishLive)
                 }
 
                 val vadWindow = FloatArray(VAD_WINDOW_SAMPLES)
-                var vadSamples = 0
-                var vadHasDetectedSpeech = false
                 fun acceptResampledAudio(samples: FloatArray) {
+                    if (samples.isEmpty()) return
                     if (!vadEnabled || vadHasDetectedSpeech) {
                         sendToAsr(samples)
                         return
@@ -103,25 +184,13 @@ internal class VoiceTypingController(
                     }
                 }
 
-                val resampler = StreamingResampler(sampleRate, TARGET_SAMPLE_RATE)
-                // Read at 20 ms cadence. The recorder's internal buffer remains larger for
-                // capture safety, while small reads avoid adding a large software batch delay.
-                val readBuffer = ShortArray(max(320, sampleRate / 50))
-                val pcmFloats = FloatArray(readBuffer.size)
-                while (!stopRequested.get()) {
-                    val count = activeRecorder.read(readBuffer, 0, readBuffer.size, AudioRecord.READ_BLOCKING)
-                    if (count < 0) error("Microphone read failed (AudioRecord error $count).")
-                    if (count == 0) continue
-                    lastAudioReadNs = SystemClock.elapsedRealtimeNanos()
-                    var peak = 0f
-                    for (i in 0 until count) {
-                        val sample = readBuffer[i] / 32768f
-                        pcmFloats[i] = sample
-                        peak = max(peak, kotlin.math.abs(sample))
-                    }
-                    listener.onAmplitude(peak)
-                    resampler.append(pcmFloats, count).forEach(::acceptResampledAudio)
+                while (!stopRequested.get() || !pcmQueue.isEmpty()) {
+                    val chunk = pcmQueue.poll(50, java.util.concurrent.TimeUnit.MILLISECONDS) ?: continue
+                    if (chunk.isEmpty()) break
+                    syncUtteranceReset()
+                    acceptResampledAudio(chunk)
                 }
+                syncUtteranceReset()
                 if (vadEnabled && vadSamples > 0) {
                     val tail = vadWindow.copyOf(vadSamples)
                     val padded = FloatArray(VAD_WINDOW_SAMPLES)
@@ -129,24 +198,39 @@ internal class VoiceTypingController(
                     val speech = activeEngine.detectSpeech(padded).any { it >= VAD_SPEECH_THRESHOLD }
                     if (speech || vadHasDetectedSpeech) sendToAsr(tail)
                 }
-                val transcript = activeEngine.finish(::publishRaw)
-                listener.onFinished(if (pcecEnabled) transcript.processed ?: transcript.raw else transcript.raw)
+                val transcript = activeEngine.finish { }
+                listener.onFinished(
+                    activeGeneration,
+                    if (pcecEnabled) transcript.processed ?: transcript.raw else transcript.raw
+                )
             } catch (error: Throwable) {
                 if (!stopRequested.get()) {
                     listener.onError(error.message ?: error.javaClass.simpleName)
                 } else {
                     try {
-                        val transcript = engine?.finish { text -> listener.onRawPartial(text) }
-                        listener.onFinished(if (VoiceTypingSettings.pcecEnabled(context)) {
-                            transcript?.processed ?: transcript?.raw.orEmpty()
-                        } else {
-                            transcript?.raw.orEmpty()
-                        })
+                        val targetGen = requestedGeneration.get()
+                        if (targetGen != activeGeneration) {
+                            engine?.resetSession(requestedSentenceStart)
+                            activeGeneration = targetGen
+                        }
+                        val transcript = engine?.finish { text -> listener.onRawPartial(activeGeneration, text) }
+                        listener.onFinished(
+                            activeGeneration,
+                            if (VoiceTypingSettings.pcecEnabled(context)) {
+                                transcript?.processed ?: transcript?.raw.orEmpty()
+                            } else {
+                                transcript?.raw.orEmpty()
+                            }
+                        )
                     } catch (finishError: Throwable) {
                         listener.onError(finishError.message ?: finishError.javaClass.simpleName)
                     }
                 }
             } finally {
+                try {
+                    audioThread?.join(1000)
+                } catch (_: Throwable) {
+                }
                 recorder = null
                 try {
                     activeRecorder?.let {
@@ -193,7 +277,7 @@ internal class VoiceTypingController(
                     rate,
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT,
-                    max(minimum * 2, rate / 5)
+                    max(minimum * 4, rate * 2)
                 )
             } catch (error: Throwable) {
                 lastFailure = error
